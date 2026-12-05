@@ -11,6 +11,7 @@ import com.bloxbean.cardano.yaci.store.core.configuration.GenesisConfig;
 import com.bloxbean.cardano.yaci.store.core.metrics.MetricsService;
 import com.bloxbean.cardano.yaci.store.core.service.publisher.ByronBlockEventPublisher;
 import com.bloxbean.cardano.yaci.store.core.service.publisher.ShelleyBlockEventPublisher;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.ApplicationEventPublisher;
@@ -48,6 +49,8 @@ class BlockFetchServiceNoBlocksTest {
         cursorService = mock(CursorService.class);
         storeProperties = mock(StoreProperties.class);
         when(storeProperties.isPrimaryInstance()).thenReturn(true);
+        // startSync() starts the keep-alive thread; with a mocked interval of 0 it would loop and fill the mocks
+        when(storeProperties.getKeepAliveInterval()).thenReturn(60_000);
 
         blockFetchService = new BlockFetchService(
                 mock(ApplicationEventPublisher.class),
@@ -60,6 +63,11 @@ class BlockFetchServiceNoBlocksTest {
                 mock(GenesisConfig.class),
                 mock(ShelleyBlockEventPublisher.class),
                 mock(ByronBlockEventPublisher.class));
+    }
+
+    @AfterEach
+    void stopKeepAlive() {
+        ReflectionTestUtils.invokeMethod(blockFetchService, "stopKeepAliveThread");
     }
 
     @Test
