@@ -59,6 +59,8 @@ public class BlockFetchService implements BlockChainDataListener {
     private boolean syncMode;
     private AtomicBoolean isError = new AtomicBoolean(false);
     private AtomicBoolean scheduledToStop = new AtomicBoolean(false);
+    private final AtomicBoolean noBlocksRecoveryRunning = new AtomicBoolean(false);
+    private static final long NO_BLOCKS_RETRY_DELAY_MS = 2000;
     private Thread keepAliveThread;
 
     //Required to publish EpochChangeEvent
@@ -370,6 +372,62 @@ public class BlockFetchService implements BlockChainDataListener {
                 log.info("Blockfetch done");
             }
         }
+    }
+
+    /**
+     * The node answered MsgNoBlocks: it will not serve the requested range. Before this, nothing reacted and sync stopped
+     * without an error. Some nodes refuse large ranges (Amaru serves at most 1000 blocks per request, Dingo
+     * max(5000, 3k)); a node can also lack a block it announced. Recover by chain-syncing again from the DB cursor, on a
+     * separate thread, because the current connection is closed and this callback runs on its event loop.
+     */
+    @Override
+    public void noBlockFound(Point from, Point to) {
+        log.warn("Node has no blocks for range {} to {} (syncMode: {}). Restarting chain-sync from the cursor.",
+                from, to, syncMode);
+
+        if (!storeProperties.isPrimaryInstance()) {
+            log.warn("Not the primary instance: not restarting sync");
+            return;
+        }
+
+        if (!noBlocksRecoveryRunning.compareAndSet(false, true)) {
+            log.debug("NoBlocks recovery already running");
+            return;
+        }
+
+        final boolean wasSyncMode = syncMode;
+        Thread recovery = new Thread(() -> {
+            try {
+                // In sync mode the same block may simply not be available yet; do not hammer the node
+                if (wasSyncMode)
+                    Thread.sleep(NO_BLOCKS_RETRY_DELAY_MS);
+
+                if (scheduledToStop.get())
+                    return;
+
+                if (wasSyncMode)
+                    shutdownSync();
+                else
+                    shutdownRangeSync();
+
+                cursorService.getCursor()
+                        .ifPresentOrElse(cursor -> {
+                            log.info("Restart N2N sync from block >> {}", cursor.getBlock());
+                            startSync(new Point(cursor.getSlot(), cursor.getBlockHash()));
+                        }, () -> {
+                            log.info("No cursor yet. Restart N2N sync from {}", from);
+                            startSync(from);
+                        });
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Exception e) {
+                log.error("Could not restart sync after NoBlocks", e);
+            } finally {
+                noBlocksRecoveryRunning.set(false);
+            }
+        }, "yaci-store-noblocks-recovery");
+        recovery.setDaemon(true);
+        recovery.start();
     }
 
     @Override
